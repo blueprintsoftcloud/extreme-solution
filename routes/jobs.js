@@ -32,11 +32,16 @@ router.post('/', verifyToken, async (req, res) => {
 
 // GET /api/jobs  — list with filters
 router.get('/', verifyToken, async (req, res) => {
-  const { status, technician, search, page = 1, limit = 20 } = req.query;
+  const { status, technician, search, page = 1, limit = 20, phone, fromDate, toDate } = req.query;
   const query = {};
 
-  if (status) query.status = status;
+  if (status) {
+    query.status = status.includes(',')
+      ? { $in: status.split(',').map(s => s.trim()) }
+      : status;
+  }
   if (technician) query.technician = technician;
+  if (phone) query.phone = phone;
   if (search) {
     query.$or = [
       { jobId: { $regex: search, $options: 'i' } },
@@ -44,6 +49,15 @@ router.get('/', verifyToken, async (req, res) => {
       { phone: { $regex: search, $options: 'i' } },
       { 'payment.mode': { $regex: search, $options: 'i' } },
     ];
+  }
+  if (fromDate || toDate) {
+    query.createdAt = {};
+    if (fromDate) query.createdAt.$gte = new Date(fromDate);
+    if (toDate) {
+      const end = new Date(toDate);
+      end.setHours(23, 59, 59, 999);
+      query.createdAt.$lte = end;
+    }
   }
 
   // Staff only see their technician's jobs (unless they created them)
@@ -94,7 +108,119 @@ router.get('/stats', verifyToken, isOwner, async (req, res) => {
     { $limit: 12 },
   ]);
 
-  res.json({ total, pending, inProgress, completed, delivered, returned, revenueAgg, creditAgg, monthlyAgg });
+  // Top customers by job count (individual + shop combined)
+  const topCustomers = await Job.aggregate([
+    {
+      $group: {
+        _id: { name: '$customerName', phone: '$phone' },
+        jobCount:    { $sum: 1 },
+        totalBilled: { $sum: '$payment.amount' },
+        totalPaid:   { $sum: { $cond: [{ $eq: ['$payment.status', 'Paid'] }, '$payment.amount', 0] } },
+        lastJobDate: { $max: '$createdAt' },
+      },
+    },
+    { $sort: { jobCount: -1 } },
+    { $limit: 10 },
+    {
+      $project: {
+        _id: 0,
+        name:        '$_id.name',
+        phone:       '$_id.phone',
+        jobCount:    1,
+        totalBilled: 1,
+        totalPaid:   1,
+        lastJobDate: 1,
+      },
+    },
+  ]);
+
+  // Top Mobile-Shop customers (type = 'Shop' in Customer collection)
+  const topShops = await Job.aggregate([
+    {
+      $lookup: {
+        from: 'customers',
+        let: { phone: '$phone' },
+        pipeline: [
+          { $match: { $expr: { $and: [{ $eq: ['$phone', '$$phone'] }, { $eq: ['$type', 'Shop'] }] } } },
+          { $project: { shopName: 1 } },
+        ],
+        as: 'shopInfo',
+      },
+    },
+    { $match: { $expr: { $gt: [{ $size: '$shopInfo' }, 0] } } },
+    {
+      $group: {
+        _id: { name: '$customerName', phone: '$phone' },
+        jobCount:    { $sum: 1 },
+        totalBilled: { $sum: '$payment.amount' },
+        totalPaid:   { $sum: { $cond: [{ $eq: ['$payment.status', 'Paid'] }, '$payment.amount', 0] } },
+        shopName:    { $first: { $arrayElemAt: ['$shopInfo.shopName', 0] } },
+        lastJobDate: { $max: '$createdAt' },
+      },
+    },
+    { $sort: { jobCount: -1 } },
+    { $limit: 10 },
+    {
+      $project: {
+        _id: 0,
+        name:        '$_id.name',
+        phone:       '$_id.phone',
+        jobCount:    1,
+        totalBilled: 1,
+        totalPaid:   1,
+        shopName:    1,
+        lastJobDate: 1,
+      },
+    },
+  ]);
+
+  // Individual vs Shop job & revenue breakdown
+  const customerTypeAgg = await Job.aggregate([
+    {
+      $lookup: {
+        from: 'customers',
+        let: { phone: '$phone' },
+        pipeline: [
+          { $match: { $expr: { $eq: ['$phone', '$$phone'] } } },
+          { $project: { type: 1 } },
+        ],
+        as: 'custInfo',
+      },
+    },
+    {
+      $addFields: {
+        custType: {
+          $cond: {
+            if:   { $gt: [{ $size: '$custInfo' }, 0] },
+            then: { $arrayElemAt: ['$custInfo.type', 0] },
+            else: 'Individual',
+          },
+        },
+      },
+    },
+    {
+      $group: {
+        _id:       '$custType',
+        jobCount:  { $sum: 1 },
+        revenue:   { $sum: { $cond: [{ $eq: ['$payment.status', 'Paid'] }, '$payment.amount', 0] } },
+        customers: { $addToSet: '$phone' },
+      },
+    },
+    { $project: { _id: 1, jobCount: 1, revenue: 1, customerCount: { $size: '$customers' } } },
+  ]);
+
+  // Top brands by job count
+  const brandAgg = await Job.aggregate([
+    { $group: { _id: '$brand', count: { $sum: 1 }, revenue: { $sum: { $cond: [{ $eq: ['$payment.status', 'Paid'] }, '$payment.amount', 0] } } } },
+    { $sort: { count: -1 } },
+    { $limit: 8 },
+  ]);
+
+  res.json({
+    total, pending, inProgress, completed, delivered, returned,
+    revenueAgg, creditAgg, monthlyAgg,
+    topCustomers, topShops, customerTypeAgg, brandAgg,
+  });
 });
 
 // GET /api/jobs/credits  (Owner only)
